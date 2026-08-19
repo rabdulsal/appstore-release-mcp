@@ -2,10 +2,16 @@
 /**
  * App Store Connect MCP Server for Relay (macOS app).
  *
- * Hybrid architecture:
- *  - Direct ASC REST API (ES256 JWT) for status, metadata, review submission
- *  - Shell-out to `fastlane mac beta` for archive+sign+upload (the one step
- *    the REST API cannot do), run as an async job with polling
+ * Hybrid architecture — two ways to get a binary to App Store Connect,
+ * both run as async jobs (polled via asc_job_status) since neither fits an
+ * MCP tool-call timeout:
+ *  - asc_upload_build: shell out to a fastlane lane to archive, sign, AND
+ *    upload — for projects building locally with Xcode.
+ *  - asc_upload_ipa: hand it an already-built, already-signed .ipa (e.g.
+ *    from `eas build`, a CI artifact, a manual Xcode archive) and it uploads
+ *    via `xcrun altool --upload-app` — no fastlane, no local archive step.
+ * Everything else (status, metadata, review submission) is direct ASC REST
+ * API (ES256 JWT).
  *
  * Env vars (credential names match fastlane's app_store_connect_api_key —
  * one credential set serves both):
@@ -13,7 +19,7 @@
  *   APPLE_ISSUER_ID       ASC issuer ID                      (required)
  *   APPLE_KEY_CONTENT     base64-encoded .p8 private key     (required, or ASC_KEY_PATH)
  *   ASC_KEY_PATH          path to the .p8 file               (alternative to APPLE_KEY_CONTENT)
- *   APPLE_TEAM_ID         Apple Developer team ID            (required for builds)
+ *   APPLE_TEAM_ID         Apple Developer team ID            (required for fastlane builds)
  *   ASC_BUNDLE_ID         app bundle ID                      (required)
  *   ASC_PROJECT_DIR       Xcode project root, where fastlane runs   (default: cwd)
  *   ASC_PLATFORM          IOS | MAC_OS | TV_OS | VISION_OS   (default: IOS)
@@ -60,7 +66,7 @@ function requireBundleId(): string {
   return BUNDLE_ID;
 }
 
-const server = new McpServer({ name: "appstore", version: "0.1.1" });
+const server = new McpServer({ name: "appstore", version: "0.1.2" });
 
 function ok(text: string) {
   return { content: [{ type: "text" as const, text }] };
@@ -81,7 +87,7 @@ function guarded<A>(fn: (args: A) => Promise<{ content: { type: "text"; text: st
 
 server.tool(
   "asc_doctor",
-  "Verify the release toolchain end-to-end: ASC API credentials, mac-app directory, fastlane, xcodebuild, and (if creds are present) that the app record exists in App Store Connect. Run this first in any release session.",
+  "Verify the release toolchain end-to-end: ASC API credentials, mac-app directory, fastlane/xcodebuild (for asc_upload_build), altool (for asc_upload_ipa), and (if creds are present) that the app record exists in App Store Connect. Run this first in any release session.",
   {},
   guarded(async () => {
     const lines: string[] = [];
@@ -115,17 +121,25 @@ server.tool(
     lines.push(existsSync(PROJECT_DIR) ? `✓ project dir: ${PROJECT_DIR}` : `✗ project dir missing: ${PROJECT_DIR}`);
     if (!existsSync(PROJECT_DIR)) healthy = false;
     if (existsSync(PROJECT_DIR) && !existsSync(join(PROJECT_DIR, "fastlane", "Fastfile"))) {
-      lines.push(`△ no fastlane/Fastfile in project dir — asc_upload_build needs one (or set ASC_UPLOAD_CMD)`);
+      lines.push(`△ no fastlane/Fastfile in project dir — only needed for asc_upload_build (or set ASC_UPLOAD_CMD)`);
     }
 
-    for (const [name, cmd] of [["fastlane", "fastlane --version"], ["xcodebuild", "xcodebuild -version"]] as const) {
+    // Toolchain checks are informational, not fatal — asc_upload_build needs
+    // fastlane/xcodebuild, asc_upload_ipa needs only altool. A project using
+    // just one path (e.g. EAS Build + asc_upload_ipa) is healthy without both.
+    for (const name of ["fastlane", "xcodebuild"] as const) {
       try {
         execSync(`which ${name}`, { stdio: "pipe" });
-        lines.push(`✓ ${name} installed`);
+        lines.push(`✓ ${name} installed (used by asc_upload_build)`);
       } catch {
-        healthy = false;
-        lines.push(`✗ ${name} not found on PATH`);
+        lines.push(`△ ${name} not found on PATH — needed for asc_upload_build, not for asc_upload_ipa`);
       }
+    }
+    try {
+      execSync("xcrun --find altool", { stdio: "pipe" });
+      lines.push("✓ xcrun altool available (used by asc_upload_ipa)");
+    } catch {
+      lines.push("△ xcrun altool not found — needed for asc_upload_ipa, not for asc_upload_build. Install Xcode Command Line Tools.");
     }
 
     if (!credIssues.length && BUNDLE_ID) {
@@ -260,13 +274,44 @@ server.tool(
   }),
 );
 
+// ── asc_upload_ipa ───────────────────────────────────────────────────────────
+
+server.tool(
+  "asc_upload_ipa",
+  "Upload an already-built, already-signed .ipa to App Store Connect via `xcrun altool --upload-app` — for binaries produced elsewhere (eas build, a CI artifact, a manual Xcode archive/export). No fastlane, no local archive step; just the ASC API key already configured for this server. Runs asynchronously — returns a job ID immediately; poll with asc_job_status. After success, watch asc_list_builds for processingState VALID.",
+  {
+    ipa_path: z.string().describe("Path to the signed .ipa file to upload"),
+  },
+  guarded(async ({ ipa_path }) => {
+    const credIssues = credentialProblems();
+    if (credIssues.length) {
+      return ok(`FAILED — cannot start upload\n${credIssues.map((p) => `- ${p}`).join("\n")}`);
+    }
+    const absPath = resolve(ipa_path);
+    if (!existsSync(absPath)) {
+      return ok(`FAILED\nFile not found: ${absPath}`);
+    }
+    if (!process.env.APPLE_KEY_ID || !process.env.APPLE_ISSUER_ID) {
+      return ok("FAILED\nAPPLE_KEY_ID and APPLE_ISSUER_ID must both be set (altool takes the ASC API key directly, no separate Apple ID needed).");
+    }
+    const args = [
+      "altool", "--upload-app", "-f", absPath, "-t", "ios",
+      "--apiKey", process.env.APPLE_KEY_ID, "--apiIssuer", process.env.APPLE_ISSUER_ID,
+    ];
+    const job = startJob("xcrun", args, PROJECT_DIR);
+    return ok(
+      `RUNNING — upload started\njob id: ${job.id}\nlog: ${job.logPath}\nPoll with asc_job_status. A normal-sized app usually finishes in under a minute; large ones can take several.`,
+    );
+  }),
+);
+
 // ── asc_job_status ────────────────────────────────────────────────────────────
 
 server.tool(
   "asc_job_status",
-  "Check a build/upload job started by asc_upload_build. Returns status (running/succeeded/failed) and the tail of the log.",
+  "Check a job started by asc_upload_build or asc_upload_ipa. Returns status (running/succeeded/failed) and the tail of the log.",
   {
-    job_id: z.string().describe("Job ID returned by asc_upload_build"),
+    job_id: z.string().describe("Job ID returned by asc_upload_build or asc_upload_ipa"),
     log_lines: z.number().int().min(5).max(200).default(30).describe("How many log lines to include"),
   },
   guarded(async ({ job_id, log_lines }) => {

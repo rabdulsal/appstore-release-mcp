@@ -2,16 +2,17 @@
 
 An MCP server that drives the **full App Store release cycle** for iOS and macOS apps: version bump → archive + TestFlight upload → metadata → review submission → status.
 
-**What makes it different:** existing App Store Connect MCP servers wrap the REST API — metadata, TestFlight management, analytics. None of them can do the one step the REST API doesn't support: **archiving, signing, and uploading your binary**. This server is a *release pilot*, not an API browser:
+**What makes it different:** existing App Store Connect MCP servers wrap the REST API — metadata, TestFlight management, analytics. None of them can do the one step the REST API doesn't support: **getting a binary onto Apple's servers**. This server is a *release pilot*, not an API browser, and gives you two ways to do that:
 
 - **Direct ASC REST API** (ES256 JWT, zero-dependency signing via `node:crypto`) for status, builds, metadata, and review submission
-- **Your existing fastlane lane** for archive + sign + upload, run as an **async job** with log polling (a real archive takes 5–15 minutes — no MCP timeout can hold that)
+- **`asc_upload_build`** — your existing fastlane lane archives, signs, and uploads, run as an **async job** with log polling (a real archive takes 5–15 minutes — no MCP timeout can hold that)
+- **`asc_upload_ipa`** — already have a signed `.ipa`? (from `eas build`, a CI pipeline, a manual Xcode archive) Upload it directly via `xcrun altool` — no fastlane, no local archive step, nothing to configure beyond the ASC API key you already have
 - **Local version bumping** across `project.pbxproj` (and `project.yml` for xcodegen projects)
 
 ## Requirements
 
-- macOS with Xcode + command line tools
-- [fastlane](https://fastlane.tools) with a lane that builds and uploads (e.g. `beta`) — only needed for `asc_upload_build`; all other tools are pure REST
+- macOS with Xcode command line tools (`xcrun altool` — used by `asc_upload_ipa`)
+- [fastlane](https://fastlane.tools) with a lane that builds and uploads (e.g. `beta`) — only needed for `asc_upload_build`; skip it entirely if you're only using `asc_upload_ipa`
 - An App Store Connect API key (`.p8`)
 
 ## Setup
@@ -39,16 +40,19 @@ For a macOS app whose Fastfile uses `platform :mac`, add `-e ASC_PLATFORM=MAC_OS
 
 | Tool | What it does |
 |---|---|
-| `asc_doctor` | Verify config, creds, fastlane, xcodebuild, app record — run first |
+| `asc_doctor` | Verify config, creds, fastlane/xcodebuild/altool, app record — run first |
 | `asc_app_status` | Versions + review states + recent builds in one call |
 | `asc_list_builds` | Build processing states (wait for `VALID` after upload) |
 | `asc_bump_version` | Bump build number / set marketing version in local project files |
 | `asc_upload_build` | Run your fastlane upload lane as an async job — returns job ID immediately |
-| `asc_job_status` | Poll a build job; status + log tail |
+| `asc_upload_ipa` | Upload an already-built `.ipa` via `xcrun altool` — async job, no fastlane needed |
+| `asc_job_status` | Poll a job started by `asc_upload_build` or `asc_upload_ipa`; status + log tail |
 | `asc_update_metadata` | Description / keywords / what's-new / promo text via REST |
 | `asc_submit_review` | Attach build + create review submission + submit |
 
 ## Release walkthrough
+
+Building locally with fastlane:
 
 ```
 asc_doctor                                   # toolchain healthy?
@@ -61,6 +65,18 @@ asc_submit_review {build_id}                 # point of no return
 asc_app_status                               # WAITING_FOR_REVIEW
 ```
 
+Already have a signed `.ipa` (EAS Build, CI, manual archive) — no fastlane needed:
+
+```
+asc_doctor
+asc_upload_ipa {ipa_path: "./build/app.ipa"} # → job id
+asc_job_status {job_id}                      # poll until succeeded
+asc_list_builds                              # wait for processingState VALID
+asc_update_metadata {whats_new: "...", create_version: "1.1.0"}
+asc_submit_review {build_id}
+asc_app_status
+```
+
 ## Environment variables
 
 Credential names deliberately match fastlane's `app_store_connect_api_key`, so one credential set serves both.
@@ -70,7 +86,7 @@ Credential names deliberately match fastlane's `app_store_connect_api_key`, so o
 | `APPLE_KEY_ID` | yes | ASC API key ID |
 | `APPLE_ISSUER_ID` | yes | ASC issuer ID |
 | `APPLE_KEY_CONTENT` / `ASC_KEY_PATH` | one of | base64-encoded `.p8` / path to `.p8` file |
-| `APPLE_TEAM_ID` | for builds | Apple Developer team ID |
+| `APPLE_TEAM_ID` | for `asc_upload_build` | Apple Developer team ID (not needed for `asc_upload_ipa`) |
 | `ASC_BUNDLE_ID` | yes | your app's bundle identifier |
 | `ASC_PROJECT_DIR` | recommended | Xcode project root where fastlane runs (default: cwd) |
 | `ASC_PLATFORM` | no | `IOS` (default), `MAC_OS`, `TV_OS`, `VISION_OS` |
